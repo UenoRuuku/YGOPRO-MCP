@@ -16,6 +16,7 @@ class Match:
         self.first = None
         self.prompt = None
         self.winner = None
+        self.actions = [[], []]
 
     def submit(self, seat, main, extra, side):
         if self.phase != "building" or self.ready[seat]:
@@ -92,6 +93,17 @@ class Match:
                 result["prompt"] = self.prompt.public()
         return result
 
+    def watch(self, seat):
+        # Only use the seat's already filtered board. No pending decisions or deck list.
+        view = {"status": self.phase, "seat": seat + 1, "actions": self.actions[seat]}
+        if self.phase == "playing":
+            view["board"] = self.boards[seat ^ self.first]
+        elif self.phase == "building":
+            view["ready"] = self.ready[seat]
+        elif self.phase == "finished":
+            view["result"] = self.state(seat)["result"]
+        return view
+
     def play(self, seat, decision, indices):
         if (
             self.phase != "playing"
@@ -103,7 +115,23 @@ class Match:
             response = self.prompt.encode(indices)
         except (ValueError, TypeError, OverflowError):
             return {"error": "invalid_selection"}
+        prompt = self.prompt
+        turn = self.boards[prompt.player]["turn"]
         error = self.step(response)
+        if not error and self.phase != "stopped":
+            if prompt.encoding in ("announce", "counters"):
+                moves = [{"action": prompt.entries[0][0]["action"]}]
+            else:
+                moves = [
+                    {
+                        key: item[key]
+                        for key in ("action", "name", "zone", "slot", "side")
+                        if key in item
+                    }
+                    for item in (prompt.entries[i][0] for i in indices)
+                ]
+            self.actions[seat].append({"turn": turn, "moves": moves})
+            self.actions[seat] = self.actions[seat][-24:]
         result = self.state(seat)
         if error:
             result["error"] = error

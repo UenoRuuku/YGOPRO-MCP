@@ -1,5 +1,6 @@
 """Loopback referee. Authenticate before dispatching to a seat-bound MCP app."""
 
+import argparse
 import secrets
 from contextlib import asynccontextmanager
 from typing import Annotated
@@ -8,7 +9,7 @@ import uvicorn
 from mcp.server.fastmcp import FastMCP, Image
 from pydantic import Field, StrictInt
 from starlette.applications import Starlette
-from starlette.responses import PlainTextResponse
+from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.routing import Mount
 
 from .catalog import Catalog, paths
@@ -86,19 +87,38 @@ def make_seat(match, seat):
     return api.streamable_http_app()
 
 
-def application(match, keys):
-    if len(keys) != 2 or not all(keys) or keys[0] == keys[1]:
-        raise ValueError("Two distinct secrets required")
+def application(match, keys, watch_keys=()):
+    credentials = [*keys, *watch_keys]
+    if (
+        len(keys) != 2
+        or len(watch_keys) not in (0, 2)
+        or not all(credentials)
+        or len(set(credentials)) != len(credentials)
+    ):
+        raise ValueError("Every seat and role requires a distinct nonempty key")
     apps = [make_seat(match, i) for i in range(2)]
-    auth = [("Bearer " + key).encode("ascii") for key in keys]
+    auth = [("Bearer " + key).encode("ascii") for key in credentials]
 
     async def dispatch(scope, receive, send):
         headers = [v for k, v in scope["headers"] if k == b"authorization"]
         if len(headers) == 1 and not any(k == b"origin" for k, _ in scope["headers"]):
-            for i in range(2):
-                if secrets.compare_digest(headers[0], auth[i]):
-                    await apps[i](scope, receive, send)
-                    return
+            if (
+                scope["method"] == "GET"
+                and scope["path"] == "/watch"
+                and not scope["query_string"]
+            ):
+                for seat, credential in enumerate(auth[2:]):
+                    if secrets.compare_digest(headers[0], credential):
+                        response = JSONResponse(
+                            match.watch(seat), headers={"Cache-Control": "no-store"}
+                        )
+                        await response(scope, receive, send)
+                        return
+            elif scope["path"] == "/mcp":
+                for seat, credential in enumerate(auth[:2]):
+                    if secrets.compare_digest(headers[0], credential):
+                        await apps[seat](scope, receive, send)
+                        return
         await PlainTextResponse("Unauthorized", status_code=401)(scope, receive, send)
 
     @asynccontextmanager
@@ -116,14 +136,24 @@ def application(match, keys):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--watch",
+        action="store_true",
+        help="Enable two seat-specific read-only viewers",
+    )
+    args = parser.parse_args()
     match = Match(Catalog(*paths()))
     keys = [secrets.token_urlsafe(32) for _ in range(2)]
-    print("Referee console only. Give each player ONLY their own bearer token.")
+    watch_keys = [secrets.token_urlsafe(32) for _ in range(2)] if args.watch else []
+    print("Private referee console. Never share agent keys with viewers.")
     for i, key in enumerate(keys):
-        print(f"Player {i + 1}   {key}", flush=True)
+        print(f"Agent {i + 1}    {key}", flush=True)
+    for i, key in enumerate(watch_keys):
+        print(f"Viewer {i + 1}   {key}", flush=True)
     print("MCP  http://127.0.0.1:8765/mcp", flush=True)
     uvicorn.run(
-        application(match, keys),
+        application(match, keys, watch_keys),
         host="127.0.0.1",
         port=8765,
         access_log=False,
