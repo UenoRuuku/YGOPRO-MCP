@@ -1,0 +1,6 @@
+[submodule "upstream/ygopro"]
+	path = upstream/ygopro
+	url = https://github.com/Fluorohydride/ygopro.git
+[submodule "upstream/ocgcore"]
+	path = upstream/ocgcore
+	url = https://github.com/Fluorohydride/ygopro-core.git

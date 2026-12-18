@@ -1,0 +1,59 @@
+﻿# YGOEngine-MCP
+
+使用原版 YGOPro 的 `ygopro-core` 运行一场双人决斗。两名玩家可以使用不同的 MCP 客户端。当前裁判独立运行，不启动图形客户端，也不连接已有的联机房间。
+
+## 本机开始
+
+1. 默认读取 `%APPDATA%\MyCardLibrary\ygopro`。如需修改，双击 `Select-Resources.cmd`，依次选择原版根目录、Lua 目录和卡图目录。取消任一步会保留原配置。重启裁判后生效。
+2. 双击 `Start-Referee.cmd`。裁判控制台会显示两个随机口令。每个客户端只配置自己的口令。控制台由主持人保管。
+3. 两名玩家分别组卡并准备。双方锁定后随机分配先攻，裁判独立洗牌。每次运行只管理一局，结束后重新启动以更换口令。
+
+支持 Streamable HTTP 的客户端使用 `http://127.0.0.1:8765/mcp`，请求头为 `Authorization: Bearer <本席口令>`。仅限本机非浏览器客户端，不接受带 Origin 的请求。支持 stdio 的客户端可使用以下配置。按实际路径替换示例值，尽可能用客户端的密钥管理器传入口令。
+
+```json
+{
+  "mcpServers": {
+    "ygo-player": {
+      "command": "C:\\YGOEngine-MCP\\.venv\\Scripts\\python.exe",
+      "args": ["C:\\YGOEngine-MCP\\stdio_player.py"],
+      "env": {"YGO_PLAYER_TOKEN": "<本席口令>"}
+    }
+  }
+}
+```
+
+## 牌手操作
+
+| 工具 | 用途 |
+|---|---|
+| `search_cards(query, offset=0)` | 公开主卡库的名称、卡号、文本检索。每页 12 张 |
+| `card_image(card_id)` | 按公开卡号读取 JPG 或 PNG，与对局状态无关 |
+| `submit_deck(main, extra, side)` | 使用卡号数组提交或替换自己的清单。未使用的区域传 `[]`。校验 OCG 标记、数量、分区、同名与卡表限制及脚本存在性 |
+| `my_deck()` | 自己提交的原始清单、锁定状态和适用卡表 |
+| `ready()` | 锁定自己的清单，等待对手 |
+| `duel_state()` | 获取本人视图。只有当前需要应答的玩家收到 `prompt` |
+| `play(decision, indices)` | 传当前 `prompt.decision` 和 `choices` 中所选的 `index` 数组。排序时按期望次序传。宣言卡名和分配计数器按 `prompt.input` 传公开卡号或各选项的数量 |
+| `surrender()` | 本席认输 |
+
+例如当前 `prompt.choices` 中有 `{"action":"summon","index":3}`，调用 `play` 时传 `{"decision":"本次决策令牌","indices":[3]}`。返回下一状态。没有 `prompt` 时等待后重读 `duel_state`。不要复用旧决策令牌。选区、表示形式、选择对象、连锁和阶段转换均按当前提示处理。引擎拒绝组合后重新读取提示。`finished` 表示决斗结束，`stopped` 表示引擎或提示解析失败，裁判已终止本局。
+
+## 权限边界
+
+- 每个口令绑定独立的 MCP 工具实例，工具参数不能切换席位。引擎和两个视图只在可信裁判进程中维护。卡片效果由选定的本地脚本及原版核心执行。工具不提供文件路径、Lua 执行、原始响应字节、存档回滚、随机种子或调试接口。
+- 普通视图只给出牌库数量、对方手牌数量和公开场面。对方盖卡无卡号、攻防、效果和持续标识。检索选项去掉牌库序号并排序后再映射回引擎。效果要求展示卡片时按消息接收者分发。近期事件只保留已实现的公开事件和发给本人的提示。未识别的决策停止对局，不回传底层数据。
+- **公平对局要求隔离 Agent 的其他能力。** 仅向模型开放本席 MCP。不要把裁判控制台、另一席口令、桌面控制、终端、文件读写、进程调试或共享会话交给牌手。具备本机同权限的 Agent 可以绕开协议。需要运行任意代码的牌手应放在单独受限的系统账户或沙箱内，凭证由可信宿主管理。裁判账户使用受信任且对牌手只读的程序、卡库、配置和脚本。对局期间不要更新资源。
+- 本版使用原版主卡库 `cards.cdb` 和 `lflist.conf` 的首张卡表，按 OCG 过滤。暂未合并 `expansions`、压缩包或额外卡库。副卡组参与校验，单局没有换备阶段。部分复杂效果、复合事件、持续公开手牌、叠放素材和提示文本尚未完全呈现。未做全卡池或侧信道安全验证。
+
+## 从源码构建
+
+Windows x64，Python 3.11，Git，Visual Studio 2022 C++ x64 工具链及 Windows SDK。`upstream/ygopro` 固定原版客户端源码供核对，按上游构建方式独立固定 `upstream/ocgcore`。编译器使用独立核心目录。`build.py` 校验 Lua 5.4.8 压缩包的 SHA-256，然后编译核心与 `snapshot.cpp`。构建产物和机器配置保留在本地。无需训练版工程。
+
+```powershell
+git submodule update --init --depth 1
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe build.py
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+测试使用本机原版中文卡库、脚本和青眼白龙卡图。测试中的固定抽牌顺序只通过测试进程的 mock 提供。启动裁判的命令为 `.\.venv\Scripts\python.exe -m ygo.server`。

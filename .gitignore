@@ -1,0 +1,6 @@
+.venv/
+build/
+*.log
+__pycache__/
+resources.json
+.ruff_cache/
