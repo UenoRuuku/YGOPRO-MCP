@@ -4,8 +4,10 @@ import logging
 import secrets
 import socket
 import sys
+import tempfile
 import unittest
 from contextlib import AsyncExitStack
+from pathlib import Path
 
 import httpx
 import uvicorn
@@ -13,6 +15,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from test_duel import monsters
+from test_replay import read_replay
 
 from ygo.catalog import ROOT, Catalog, paths
 from ygo.match import Match
@@ -25,7 +28,8 @@ class TestMCP(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(logging.disable, logging.NOTSET)
         keys = [secrets.token_urlsafe(32) for _ in range(2)]
         cat = Catalog(*paths())
-        match = Match(cat)
+        output = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        match = Match(cat, replay_dirs=(output,))
         server = uvicorn.Server(
             uvicorn.Config(
                 application(match, keys), log_level="error", access_log=False
@@ -42,6 +46,9 @@ class TestMCP(unittest.IsolatedAsyncioTestCase):
                             await task
                         await asyncio.sleep(0.01)
                     await self.exercise(keys, cat, port)
+                    (replay,) = output.glob("*.yrp")
+                    self.assertIn("-surrender-", replay.name)
+                    self.assertTrue(read_replay(replay)["responses"])
             finally:
                 server.should_exit = True
                 await task

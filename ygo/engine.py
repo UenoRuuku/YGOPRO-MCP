@@ -7,6 +7,8 @@ import struct
 
 from .catalog import ROOT
 
+# LP, opening hand, draw count, Master Rule 2020
+DUEL_PARAMETERS = (8000, 5, 1, 5 << 16)
 ZONES = {
     1: "deck",
     2: "hand",
@@ -135,19 +137,24 @@ class Engine:
     def start(self, decks):
         if self.handle:
             raise RuntimeError
-        self.handle = self.lib.create_duel_v2(secrets.token_bytes(32))
+        seed = secrets.token_bytes(32)
+        self.handle = self.lib.create_duel_v2(seed)
         if not self.handle or self.failed:
             raise RuntimeError("core initialization")
+        piles = []
+        lp, hand, draw, options = DUEL_PARAMETERS
         for player, (main, extra, _) in enumerate(decks):
-            self.lib.set_player_info(self.handle, player, 8000, 5, 1)
+            self.lib.set_player_info(self.handle, player, lp, hand, draw)
             for zone, cards in [(1, main), (64, extra)]:
                 shuffled = list(cards)
                 secrets.SystemRandom().shuffle(shuffled)
+                piles.append(shuffled)
                 for code in shuffled:
                     self.lib.new_card(self.handle, code, player, player, zone, 0, 8)
         if self.failed:
             raise RuntimeError("card initialization")
-        self.lib.start_duel(self.handle, 0)
+        self.lib.start_duel(self.handle, options)
+        return seed, piles
 
     def close(self):
         if self.handle:

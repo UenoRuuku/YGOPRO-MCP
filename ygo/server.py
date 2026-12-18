@@ -3,6 +3,7 @@
 import argparse
 import secrets
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Annotated
 
 import uvicorn
@@ -12,7 +13,7 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.routing import Mount
 
-from .catalog import Catalog, paths
+from .catalog import ROOT, Catalog, paths
 from .match import Match
 
 Cards = Annotated[list[StrictInt], Field(max_length=60)]
@@ -81,7 +82,7 @@ def make_seat(match, seat):
     def surrender() -> dict:
         """Concede this duel immediately."""
         if match.phase == "playing":
-            match.finish(1 - seat)
+            match.finish(1 - seat, surrendered=True)
         return match.state(seat)
 
     return api.streamable_http_app()
@@ -142,8 +143,23 @@ def main():
         action="store_true",
         help="Enable two seat-specific read-only viewers",
     )
+    recording = parser.add_mutually_exclusive_group()
+    recording.add_argument(
+        "--replay-dir", type=Path, help="Save YRP2 files only in this directory"
+    )
+    recording.add_argument(
+        "--no-replay", action="store_true", help="Disable replay recording"
+    )
     args = parser.parse_args()
-    match = Match(Catalog(*paths()))
+    resources = paths()
+    replay_dirs = ()
+    if not args.no_replay:
+        replay_dirs = (
+            (args.replay_dir.absolute(),)
+            if args.replay_dir
+            else (resources[0] / "replay", ROOT / "replays")
+        )
+    match = Match(Catalog(*resources), replay_dirs=replay_dirs)
     keys = [secrets.token_urlsafe(32) for _ in range(2)]
     watch_keys = [secrets.token_urlsafe(32) for _ in range(2)] if args.watch else []
     print("Private referee console. Never share agent keys with viewers.")

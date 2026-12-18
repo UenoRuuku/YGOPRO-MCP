@@ -1,13 +1,19 @@
 """One two-seat single duel. All calls run on the same event loop without awaits."""
 
+import logging
 import secrets
 
 from .decision import Decision
-from .engine import Engine
+from .engine import DUEL_PARAMETERS, Engine
+from .replay import Replay
+
+logger = logging.getLogger(__name__)
 
 
 class Match:
-    def __init__(self, catalog):
+    def __init__(self, catalog, *, replay_dirs=()):
+        self.replay_dirs = replay_dirs
+        self._replay = None
         self.catalog = catalog
         self.engine = Engine(catalog)
         self.decks = [None, None]
@@ -48,12 +54,23 @@ class Match:
     def step(self, response=None):
         try:
             if response is None:
-                self.engine.start([self.decks[self.first], self.decks[1 - self.first]])
+                seed, piles = self.engine.start(
+                    [self.decks[self.first], self.decks[1 - self.first]]
+                )
+                if self.replay_dirs:
+                    self._replay = Replay(self.first, seed, piles, DUEL_PARAMETERS)
             for _ in range(1000):
                 packet = self.engine.advance(response)
                 if packet == b"\x01" and self.prompt:
                     self.prompt.id = secrets.token_urlsafe(16)
                     return "invalid_selection"
+                # Record accepted replies only, including automatic empty-chain passes.
+                if self._replay is not None and response is not None:
+                    try:
+                        self._replay.append(response)
+                    except ValueError as exc:
+                        self._replay = None
+                        logger.error("Recording disabled: %s", exc)
                 if packet[0] == 5 and len(packet) == 3:
                     self.finish(self.first ^ packet[1] if packet[1] in (0, 1) else None)
                     return
@@ -66,15 +83,22 @@ class Match:
                 return
             raise RuntimeError
         except Exception:  # noqa: BLE001 - never expose native errors to either player
+            self._replay = None
             self.phase = "stopped"
             self.prompt = None
             self.engine.close()
 
-    def finish(self, winner):
+    def finish(self, winner, *, surrendered=False):
         self.winner = winner
         self.phase = "finished"
         self.prompt = None
         self.engine.close()
+        replay, self._replay = self._replay, None
+        if replay is not None:
+            try:
+                replay.save(self.replay_dirs, winner, surrendered)
+            except Exception:  # A recording failure cannot change the verdict.
+                logger.exception("Failed to save YGOPro replay")
 
     def state(self, seat):
         result = {"status": self.phase}

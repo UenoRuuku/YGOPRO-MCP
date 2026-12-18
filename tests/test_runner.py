@@ -7,11 +7,13 @@ import socket
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import uvicorn
 from test_duel import monsters
+from test_replay import read_replay, replay_to_win
 
 from ygo.agent import Agent, AgentError
 from ygo.catalog import Catalog, paths
@@ -51,7 +53,8 @@ class TestRunner(unittest.IsolatedAsyncioTestCase):
         keys = [secrets.token_urlsafe(32) for _ in range(2)]
         cat = Catalog(*paths())
         ids = monsters(cat)
-        match = Match(cat)
+        output = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        match = Match(cat, replay_dirs=(output,))
         server = uvicorn.Server(
             uvicorn.Config(
                 application(match, keys), log_level="error", access_log=False
@@ -93,6 +96,10 @@ class TestRunner(unittest.IsolatedAsyncioTestCase):
             finally:
                 server.should_exit = True
                 await task
+        (path,) = output.glob("*.yrp")
+        recording = read_replay(path)
+        self.assertEqual(recording["names"][0], f"Agent {match.first + 1}")
+        self.assertEqual(replay_to_win(cat, recording), match.first)
 
     async def test_wait_retry_opponent_chain_and_stop(self):
         def prompt(token):
