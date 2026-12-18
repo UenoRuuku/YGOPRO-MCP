@@ -102,6 +102,20 @@ class Board(VisibleEvents):
                 pos = 2 if old and old.get("stance") == "attack" else 8
                 rows.append(self.card(player, zone, 0, pos))
                 continue
+            if flags == 1 and slot is not None:
+                # MyCard masks single-card updates with QUERY_CODE and padding.
+                # Never infer visibility or occupancy from a code alone.
+                (code,) = struct.unpack_from("<I", row, 8)
+                code &= 0x7FFFFFFF
+                if player == self.me and old and code and code != old.get("id"):
+                    card = self.catalog.label(code)
+                    for key in ("face_up", "stance"):
+                        if key in old:
+                            card[key] = old[key]
+                    rows.append(card)
+                else:
+                    rows.append(old)
+                continue
             if flags & 3 != 3:
                 raise ValueError("missing card or position")
             code, location = struct.unpack_from("<II", row, 8)

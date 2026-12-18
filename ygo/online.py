@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 # gframe/network.h. The 16-bit length includes the opcode but not the length.
 RESPONSE, UPDATE_DECK, HAND_RESULT, TP_RESULT = 1, 2, 3, 4
 PLAYER_INFO, JOIN_GAME, SURRENDER, TIME_CONFIRM, READY = 0x10, 0x12, 0x14, 0x15, 0x22
+HS_START = 0x25
 GAME_MSG, ERROR_MSG, SELECT_HAND, SELECT_TP = 1, 2, 3, 4
 CHANGE_SIDE, WAITING_SIDE, REPLAY = 7, 8, 0x17
 TYPE_CHANGE, DUEL_START, DUEL_END, TIME_LIMIT, PLAYER_CHANGE = (
@@ -109,6 +110,7 @@ class OnlinePlayer(PlayerSession):
         self.phase = "connecting"
         self.writer = self.task = self.board = self.lobby_seat = None
         self.opponent_ready = False
+        self.is_host = self.ready_confirmed = self.start_sent = False
         self.pending = self.deadline = self.error = None
         self.conceding = False
         self.room = None
@@ -271,6 +273,7 @@ class OnlinePlayer(PlayerSession):
                 return
             if kind == 2 and self.phase == "building":
                 self.ready[0] = False
+                self.ready_confirmed = self.start_sent = False
                 self.error = "deck_rejected"
                 self.deck_error = {
                     1: "banlist",
@@ -311,6 +314,7 @@ class OnlinePlayer(PlayerSession):
             if self.room is None or self.phase != "connecting":
                 return self.stop("unexpected_seat_change")
             self.lobby_seat = lobby_seat
+            self.is_host = data[0] >> 4 == 1
             self.phase = "building"
             mode = "Match" if self.match_mode else "single duel"
             print(f"YGOPro: joined {mode}. Waiting for deck.", flush=True)
@@ -318,8 +322,16 @@ class OnlinePlayer(PlayerSession):
             seat, status = divmod(data[0], 16)
             if seat == 1 - self.lobby_seat:
                 self.opponent_ready = status == 9
-            elif seat == self.lobby_seat and status == 10:
-                self.ready[0] = False
+            elif seat == self.lobby_seat:
+                # lock() requests readiness. Wait for the server to accept it.
+                self.ready_confirmed = status == 9 and self.ready[0]
+                if status == 10:
+                    self.ready[0] = False
+            if not (self.ready_confirmed and self.opponent_ready):
+                self.start_sent = False
+            elif self.is_host and not self.start_sent:
+                self.writer.write(frame(HS_START))
+                self.start_sent = True
         elif (
             op == DUEL_START and self.phase in ("building", "siding") and self.ready[0]
         ):

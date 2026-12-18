@@ -18,7 +18,7 @@ from ygo.board import Board
 from ygo.catalog import Catalog, paths
 from ygo.engine import DUEL_PARAMETERS
 from ygo.online import OnlinePlayer, frame, receive
-from ygo.replay import Replay
+from ygo.replay import NetworkReplays, Replay
 from ygo.runner import run_seat
 from ygo.server import application
 from ygo.viewer import describe
@@ -72,6 +72,55 @@ class TestOnline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(b.view()["opponent"]["hand_count"], 2)
         with self.assertRaises(ValueError):
             b.update(bytes([6, 0, 4]) + bytes(4))
+
+    def test_mycard_code_only_single_updates_keep_hidden_cards_private(self):
+        p = self.series()
+        p.handle(1, struct.pack("<BBBI", 90, 1, 1, 0))
+        p.handle(1, bytes([7, 1, 8, 2]) + row(0, 1, 8, 8))
+        before = p.board.view()
+        for zone, slot, count in ((2, 0, 16), (8, 2, 7)):
+            for i in range(count):
+                data = struct.pack("<III", 80, 1, SECRET if i % 2 else 0) + bytes(68)
+                p.handle(1, bytes([7, 1, zone, slot]) + data)
+        self.assertEqual(p.board.view(), before)
+        for view in (p.state(0), p.watch(0)):
+            self.assertNotIn(str(SECRET), json.dumps(view))
+            self.assertEqual(view["status"], "playing")
+        p.handle(1, struct.pack("<BBBI", 90, 0, 1, 0))
+        p.handle(1, bytes([7, 0, 2, 0]) + struct.pack("<III", 12, 1, SECRET))
+        self.assertEqual(p.board.view()["me"]["hand"][0]["id"], SECRET)
+        with self.assertRaises(struct.error):
+            p.handle(1, bytes([7, 1, 2, 0]) + struct.pack("<II", 8, 1))
+        with self.assertRaises(ValueError):
+            p.handle(1, bytes([6, 1, 2]) + struct.pack("<III", 12, 1, SECRET))
+
+    def test_lobby_start_requires_host_and_both_confirmations(self):
+        for role in (0, 1, 0x10, 0x11):
+            p = OnlinePlayer(self.cat, "127.0.0.1")
+            p.writer = Mock()
+            p.handle(18, ROOM)
+            p.handle(19, bytes([role]))
+            own = (role & 1) << 4
+            other = own ^ 16
+            p.handle(33, bytes([other | 9]))
+            p.submit(0, self.main, [], [])
+            p.lock(0)
+            self.assertEqual(p.writer.write.call_count, 1)
+            p.writer.write.reset_mock()
+            p.handle(33, bytes([other | 10]))
+            p.handle(33, bytes([own | 9]))
+            p.writer.write.assert_not_called()
+            p.handle(33, bytes([other | 9]))
+            p.handle(33, bytes([other | 9]))
+            p.handle(33, bytes([own | 9]))
+            if role & 16:
+                p.writer.write.assert_called_once_with(frame(0x25))
+            else:
+                p.writer.write.assert_not_called()
+            p.writer.write.reset_mock()
+            p.handle(21, b"")
+            p.handle(33, bytes([other | 9]))
+            p.writer.write.assert_not_called()
 
     def test_shuffle_keeps_public_pendulums_and_battle_updates_only_face_up(self):
         b = Board(self.cat, start(0))
@@ -224,7 +273,7 @@ class TestOnline(unittest.IsolatedAsyncioTestCase):
                     w.write(
                         b"\0\x12"
                         + ROOM
-                        + frame(19, b"\x01")
+                        + frame(19, b"\x11")
                         + frame(25, b"untrusted-chat")
                     )
                     jobs.append(
@@ -251,6 +300,8 @@ class TestOnline(unittest.IsolatedAsyncioTestCase):
                             )
                     self.assertEqual(calls[1]["feedback"], "deck_rejected")
                     self.assertFalse(calls[1]["my_deck"]["locked"])
+                    w.write(frame(33, b"\x09") + frame(33, b"\x19"))
+                    self.assertEqual(await receive(r), (0x25, b""))
                     w.write(frame(21) + frame(3))
                     self.assertEqual(await receive(r), (3, b"\x01"))
                     w.write(frame(5, b"\x01\x01") + frame(3))
@@ -396,6 +447,59 @@ class TestOnline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p.state(0)["result"], "win")
         self.assertEqual(p.watch(0)["match"]["games"], ["win", "loss", "win"])
         self.assertEqual([f.read_bytes() for f in sorted(output.glob("*/*.yrp"))], data)
+
+    def test_match_replays_batched_after_final_game(self):
+        output = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        p = self.series(output)
+        p.handle(1, bytes([5, 0, 1]))
+        p.handle(7, b"")
+        p.lock(0)
+        p.handle(21, b"")
+        p.handle(1, start(0))
+        p.handle(1, bytes([5, 0, 1]))
+        packets = []
+        for version in (0, 1):
+            raw = bytearray(
+                Replay(
+                    0,
+                    bytes([version]) * 32,
+                    [self.main, [], [SECRET], []],
+                    DUEL_PARAMETERS,
+                ).encode()
+            )
+            raw[31] = 0  # older servers omit shuffle metadata
+            raw[64] = version
+            packets.append(bytes(raw))
+            p.handle(23, bytes(raw))
+            p.handle(23, bytes(raw))
+            self.assertFalse(list(output.iterdir()))
+            self.assertNotIn(str(SECRET), json.dumps(p.watch(0)))
+        p.handle(22, b"")
+        files = sorted(output.glob("*/*.yrp"))
+        self.assertEqual([f.name for f in files], ["Game-1.yrp", "Game-2.yrp"])
+        self.assertEqual([f.read_bytes() for f in files], packets)
+
+    def test_network_replay_bounds_and_raw_body(self):
+        replay = Replay(0, bytes(32), [self.main, [], self.main, []], DUEL_PARAMETERS)
+        raw = replay.encode()
+        output = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        collector = NetworkReplays(output)
+        for offset, value in [(31, 5), (64, 2), (24, 255), (28, 2), (18, 9)]:
+            invalid = bytearray(raw)
+            invalid[offset] = value
+            collector.collect(1, bytes(invalid))
+        collector.collect(1, raw[:-1])
+        collector.collect(1, raw + b"junk")
+        self.assertFalse(collector.packets)
+        header = bytearray(raw[:80])
+        header[8] = 0x10
+        header[16:20] = bytes(4)
+        packet = bytes(header + replay.body)
+        collector.collect(2, packet[:-1])
+        self.assertFalse(collector.packets)
+        collector.collect(2, packet)
+        collector.save(2)
+        self.assertEqual(next(output.glob("*/Game-2.yrp")).read_bytes(), packet)
 
     def test_match_kill_and_draw(self):
         for kill in (False, True):

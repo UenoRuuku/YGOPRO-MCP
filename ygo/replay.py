@@ -112,54 +112,69 @@ class Replay:
         logger.error("No replay saved. Check the referee's output directory.")
 
 
+def _network_body(packet):
+    if not HEADER.size < len(packet) <= 65534:
+        return None
+    magic, version, flags, _, size, _, prop, dictionary, shuffle, _, header = (
+        HEADER.unpack_from(packet)
+    )
+    # Older YRP2 writers leave header_version and/or shuffle metadata zero.
+    if (
+        magic != b"yrp2"
+        or version != VERSION
+        or header not in (0, 1)
+        or flags not in (UNIFORM, UNIFORM | COMPRESSED)
+        or shuffle > OTHER_SHUFFLE
+    ):
+        return None
+    payload = packet[HEADER.size :]
+    if not flags & COMPRESSED:
+        return payload if size in (0, len(payload)) else None
+    if not 112 <= size <= MAX_BODY or prop != 93 or not 0 < dictionary <= DICT_SIZE:
+        return None
+    # gframe uses LZMA1EXT with an optional end marker. Supply the declared
+    # size for markerless streams and the LZMA-alone sentinel for marked ones.
+    # Raw decoding past the declared end can interpret padding as another byte.
+    for length in (struct.pack("<Q", size), b"\xff" * 8):
+        decoder = lzma.LZMADecompressor(
+            format=lzma.FORMAT_ALONE, memlimit=2 * DICT_SIZE
+        )
+        try:
+            body = decoder.decompress(
+                packet[24:29] + length + payload, max_length=size + 1
+            )
+        except lzma.LZMAError:
+            continue
+        if len(body) == size and decoder.eof and not decoder.unused_data:
+            return body
+    return None
+
+
 class NetworkReplays:
     """Keep server recordings outside both MCP roles until STOC_DUEL_END."""
 
     def __init__(self, directory):
         self.directory = Path(directory)
-        self.packets = {}
+        self.packets = []
 
     def collect(self, game, packet):
-        if not 1 <= game <= 3 or game in self.packets:
+        if not 1 <= game <= 3 or len(self.packets) >= game:
             return
-        if not HEADER.size < len(packet) <= 65534:
+        if any(data == packet for _, data in self.packets):
             return
-        magic, version, flags, _, size, _, prop, dictionary, shuffle, _, header = (
-            HEADER.unpack_from(packet)
-        )
-        if (
-            magic != b"yrp2"
-            or version != VERSION
-            or header != 1
-            or flags not in (UNIFORM, UNIFORM | COMPRESSED)
-            or not 112 <= size <= MAX_BODY
-            or shuffle not in (1, 2, 3, 4)
-        ):
+        body = _network_body(packet)
+        if body is None:
             return
-        # The upstream LZMA1EXT encoder omits the optional end marker. Bound
-        # both dictionary and output, then preserve the server bytes verbatim.
-        body = packet[HEADER.size :]
-        if flags & COMPRESSED:
-            if prop != 93 or not 0 < dictionary <= DICT_SIZE:
+        # Replay::ReadInfo reads two names, duel parameters and four piles.
+        offset = 96
+        for _ in range(4):
+            if offset + 4 > len(body):
                 return
-            try:
-                decoder = lzma.LZMADecompressor(
-                    format=lzma.FORMAT_RAW,
-                    filters=[
-                        {
-                            "id": lzma.FILTER_LZMA1,
-                            "dict_size": dictionary,
-                            "lc": 3,
-                            "lp": 0,
-                            "pb": 2,
-                        }
-                    ],
-                )
-                body = decoder.decompress(body, max_length=size + 1)
-            except lzma.LZMAError:
+            (count,) = struct.unpack_from("<I", body, offset)
+            offset += 4 + 4 * count
+            if count > 250 or offset > len(body):
                 return
-        if len(body) == size:
-            self.packets[game] = packet
+        self.packets.append((game, packet))
 
     def save(self, count):
         if len(self.packets) != count:
@@ -176,7 +191,11 @@ class NetworkReplays:
                 time.strftime("Online-%Y%m%d-%H%M%S-") + secrets.token_hex(4)
             )
             folder.mkdir(mode=0o700)
-            for number, data in self.packets.items():
+            # A server may send each replay immediately or send the entire
+            # Match in order at the end. Each arrival bounds its game number.
+            number = count + 1
+            for game, data in reversed(self.packets):
+                number = min(game, number - 1)
                 target = folder / f"Game-{number}.yrp"
                 with target.open("xb") as out:
                     out.write(data)
