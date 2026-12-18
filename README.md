@@ -1,6 +1,32 @@
 # YGOEngine-MCP
 
-使用原版 YGOPro 的 `ygopro-core` 运行一场双人决斗。两名玩家可以使用不同的 MCP 客户端。当前裁判独立运行，不启动图形客户端，也不连接已有的联机房间。
+支持两种模式。联机玩家连接已有的原版 YGOPro 单局或 Match 房，由房主的服务端裁决。本地裁判使用原版 `ygopro-core` 管理两名 MCP 玩家。两种模式都可以使用原来的 Agent Runner 和只读观战窗口。
+
+## 真人开房，AI 加入
+
+1. 真人在原版 YGOPro 中创建局域网 **单局** 或 **Match** 房间。双方使用相同的 OCG 卡库和禁限表。首次联调建议关闭计时或给足思考时间。模型每次决策都可能消耗数秒甚至更久。
+2. AI 一侧完成文末的 Python 环境和依赖安装，配置本机原版资源。联机模式无需编译本地 DLL。双击 `Join-Room.cmd`，按提示输入房主 IP、端口和房间密码。同机测试使用 `127.0.0.1`，默认端口 `7911`，空密码直接回车。不要同时启动占用同一 MCP 端口的本机裁判。
+3. 看到 `joined single duel` 或 `joined Match` 后，双击 `Run-Agent.cmd`，选择已登录的 Agent，输入 **Agent 1** 口令和策略。它会组卡并向房主提交准备。房间里会显示 `[AI] Agent`。真人按原版流程选卡组、准备、开始。猜拳、先后攻和整局操作都交给 Agent。
+4. 想看自己 AI 的操作时，双击 `Watch-Agent.cmd`，只给观看者 **Viewer 1** 口令。保持联机窗口和 Runner 运行。结束后关闭联机窗口，再启动即可加入下一局。
+
+也可用命令行指定地址、显示名和端口。`--password` 会私下询问密码，空密码可省略这个选项。`--watch` 开启只读观战。
+
+```powershell
+.\.venv\Scripts\python.exe -m ygo.online 127.0.0.1 --port 7911 --name Ruuku --password --watch --replay-dir replays
+```
+
+- 协议版本为 `0x1362`，支持局域网和允许 AI 加入的兼容直连单局和 Match 房。尚未接入平台登录、匹配、排位、双打和断线重连。
+- 联机地址和密码由启动者提供。原版 TCP 协议没有加密，请使用可信网络和独立的房间密码。MCP 只监听本机，只有一个玩家席。Agent 无法通过工具指定服务器、发送任意网络包、读取聊天或取得录像。服务端负责规则和胜负，仍需信任房主。
+- 直接接 MCP 时，`connecting` 等待入房，`building` 组卡准备，`opening` 处理猜拳和先后攻，`playing` 对局。只有当前 `prompt` 可回答。发送成功后继续轮询，服务端拒绝时会返回 `reason`，重新选择须使用新令牌。`seconds_left` 是本方收到的倒计时估计值，最终以服务端为准。召唤、连锁结算等时点可能先收到选择提示，随后才收到完整场面。若 `board.stats_pending_refresh` 为真，攻防为上次同步值。`finished` 表示已收到胜负，`stopped` 表示连接或协议异常。
+
+### Match 换备与联机录像
+
+房主选择 Match 后，客户端会自动识别赛制。初次组卡时请准备副卡组。只需启动一次 Runner，首局进行猜拳，后续由服务器通知有权选择先后攻的一方。`match.game` 是局号，`match.games` 是按本方视角排列的各局结果。`game_over` 表示本局结束，仍需继续轮询，直到 `finished` 才算整场结束。
+
+- `siding` 表示可换备。Agent 可参考本方 `last_board` 和 `my_deck()`，通过 `submit_deck` 提交三组完整清单，再调用 `ready()` 确认。保留现状时可以直接 `ready()`。使用 Runner 的 Agent 在换备时返回三组卡号数组即可，不换牌时原样返回。每组张数和三个区域合计的每个卡号数量都必须保持不变。
+- `side_rejected` 表示房主拒绝了换备。客户端恢复本方上一局的清单，Agent 可以重新提交。观看者只能看到比分和换备状态，无法读取副卡组或进行换备。
+- `Join-Room.cmd` 默认将服务器发来的有效 YRP2 录像按局号保存在 `replays/Online-日期-时间-随机标识/`。直接运行 `ygo.online` 时用 `--replay-dir` 启用。整场结束前不会写盘，服务器未下发的录像无法补录。录像可用相同版本的原版 YGOPro 打开。仅在信任的房间启用录像，完整录像包含双方卡组和未公开信息。
+- Runner 的 `--limit` 适用于整次启动，默认 300 次。长对局可按可接受的模型用量调高上限，或在同一联机窗口存活时使用原口令恢复。服务器会继续计时。
 
 ## 本机开始
 
@@ -93,13 +119,13 @@ Runner 保管席位口令和一次性决策令牌，移除子进程环境中的 
 | `search_cards(query, offset=0)` | 公开主卡库的名称、卡号、文本检索。每页 12 张 |
 | `card_image(card_id)` | 按公开卡号读取 JPG 或 PNG，与对局状态无关 |
 | `submit_deck(main, extra, side)` | 使用卡号数组提交或替换自己的清单。未使用的区域传 `[]`。校验 OCG 标记、数量、分区、同名与卡表限制及脚本存在性 |
-| `my_deck()` | 自己提交的原始清单、锁定状态和适用卡表 |
+| `my_deck()` | 自己当前提交的清单、锁定状态和适用卡表 |
 | `ready()` | 锁定自己的清单，等待对手 |
 | `duel_state()` | 获取本人视图。只有当前需要应答的玩家收到 `prompt` |
 | `play(decision, indices)` | 传当前 `prompt.decision` 和 `choices` 中所选的 `index` 数组。排序时按期望次序传。宣言卡名和分配计数器按 `prompt.input` 传公开卡号或各选项的数量 |
 | `surrender()` | 本席认输 |
 
-例如当前 `prompt.choices` 中有 `{"action":"summon","index":3}`，调用 `play` 时传 `{"decision":"本次决策令牌","indices":[3]}`。返回下一状态。没有 `prompt` 时等待后重读 `duel_state`。不要复用旧决策令牌。选区、表示形式、选择对象、连锁和阶段转换均按当前提示处理。引擎拒绝组合后重新读取提示。`finished` 表示决斗结束，`stopped` 表示引擎或提示解析失败，裁判已终止本局。
+例如当前 `prompt.choices` 中有 `{"action":"summon","index":3}`，调用 `play` 时传 `{"decision":"本次决策令牌","indices":[3]}`。返回下一状态。在组卡和换备阶段以外，没有 `prompt` 时等待后重读 `duel_state`。不要复用旧决策令牌。选区、表示形式、选择对象、连锁和阶段转换均按当前提示处理。引擎拒绝组合后重新读取提示。`finished` 表示决斗结束，`stopped` 表示引擎或提示解析失败，裁判已终止本局。
 
 ## 权限边界
 

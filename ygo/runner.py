@@ -19,8 +19,12 @@ RULES = (
     'For a public card lookup return {"query":"name or ID","offset":0}. '
     'During building return {"main":[...],"extra":[],"side":[]} using printed numeric IDs '
     "(40-60 main, up to 15 each extra and side). A valid deck locks immediately. "
-    'During play return {"indices":[0]} with legal choice indices in order. '
+    "During siding use the same three lists from my_deck.deck. Swap cards with the side deck "
+    "or return unchanged lists. Preserve each pile size and all combined card counts. "
+    "Use only your own observations. A Match continues across games until finished. "
+    'During opening (rock-paper-scissors or first/second) and play return {"indices":[0]} with legal choice indices in order. '
     "Follow prompt.input for card announcements and counter allocations. "
+    "When stats_pending_refresh is true, ATK and DEF are last reported values. "
     "You may be asked to respond on the opponent turn. The runner handles waiting."
 )
 
@@ -57,8 +61,9 @@ async def drive(call, agent, strategy, poll=1, limit=300, report=print):
     searches = []
     attempts = calls = 0
     waiting = False
+    submitted = False
     while state["status"] not in ("finished", "stopped"):
-        building = state["status"] == "building"
+        building = state["status"] in ("building", "siding")
         if (building and state["ready"]) or (not building and "prompt" not in state):
             if not waiting:
                 report("等待对手，Agent 空闲。")
@@ -67,7 +72,15 @@ async def drive(call, agent, strategy, poll=1, limit=300, report=print):
             state = await call("duel_state")
             continue
         waiting = False
-        if deck is None:
+        # A network host can reject the deck or retry a decision after the MCP
+        # call has already returned. Count it once, on the next actionable state.
+        if submitted:
+            submitted = False
+            feedback = state.get("reason")
+            attempts = attempts + 1 if feedback else 0
+            if building:
+                deck = None
+        if deck is None or (building and deck["locked"]):
             deck = await call("my_deck")
         if calls >= limit or attempts >= 5:
             raise AgentError("达到调用上限或连续 5 次回复无效，已暂停本席。")
@@ -77,7 +90,12 @@ async def drive(call, agent, strategy, poll=1, limit=300, report=print):
             decision = visible["prompt"].pop("decision")
         calls += 1
         report(
-            f"第 {calls} 次调用 Agent，" + ("组卡中。" if building else "等待决策。")
+            f"第 {calls} 次调用 Agent，"
+            + (
+                {"building": "组卡中。", "siding": "换备中。"}.get(
+                    state["status"], "等待决策。"
+                )
+            )
         )
         text = await agent.ask(
             {
@@ -117,7 +135,7 @@ async def drive(call, agent, strategy, poll=1, limit=300, report=print):
             state = await call("duel_state")
             continue
         state = result
-        searches, feedback, attempts = [], None, 0
+        searches, feedback, submitted = [], None, True
     return state
 
 
@@ -198,8 +216,12 @@ def main():
             else "连接或启动失败，请检查裁判、席位口令和 Agent 程序。"
         ) from None
     if result["status"] == "stopped":
-        raise SystemExit("裁判已中止本局。")
-    print("对局结束，结果为", result["result"])
+        raise SystemExit("本局已中止。" + result.get("reason", ""))
+    if "match" in result:
+        score = result["match"]
+        print(f"Match 结束，{score['wins']} 胜 {score['losses']} 负 {score['draws']} 平")
+    else:
+        print("对局结束，结果为", result["result"])
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Local, referee-only YGOPro YRP2 recording (gframe/replay.h and single_duel.cpp)."""
+"""Trusted local recording and end-of-match YGOPro YRP2 storage (gframe/replay.h and single_duel.cpp)."""
 
 import logging
 import lzma
@@ -110,3 +110,76 @@ class Replay:
             print(f"Replay saved: {path}", flush=True)
             return
         logger.error("No replay saved. Check the referee's output directory.")
+
+
+class NetworkReplays:
+    """Keep server recordings outside both MCP roles until STOC_DUEL_END."""
+
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self.packets = {}
+
+    def collect(self, game, packet):
+        if not 1 <= game <= 3 or game in self.packets:
+            return
+        if not HEADER.size < len(packet) <= 65534:
+            return
+        magic, version, flags, _, size, _, prop, dictionary, shuffle, _, header = (
+            HEADER.unpack_from(packet)
+        )
+        if (
+            magic != b"yrp2"
+            or version != VERSION
+            or header != 1
+            or flags not in (UNIFORM, UNIFORM | COMPRESSED)
+            or not 112 <= size <= MAX_BODY
+            or shuffle not in (1, 2, 3, 4)
+        ):
+            return
+        # The upstream LZMA1EXT encoder omits the optional end marker. Bound
+        # both dictionary and output, then preserve the server bytes verbatim.
+        body = packet[HEADER.size :]
+        if flags & COMPRESSED:
+            if prop != 93 or not 0 < dictionary <= DICT_SIZE:
+                return
+            try:
+                decoder = lzma.LZMADecompressor(
+                    format=lzma.FORMAT_RAW,
+                    filters=[
+                        {
+                            "id": lzma.FILTER_LZMA1,
+                            "dict_size": dictionary,
+                            "lc": 3,
+                            "lp": 0,
+                            "pb": 2,
+                        }
+                    ],
+                )
+                body = decoder.decompress(body, max_length=size + 1)
+            except lzma.LZMAError:
+                return
+        if len(body) == size:
+            self.packets[game] = packet
+
+    def save(self, count):
+        if len(self.packets) != count:
+            logger.warning(
+                "Server provided %d valid replays for %d games",
+                len(self.packets),
+                count,
+            )
+        if not self.packets:
+            return
+        try:
+            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            folder = self.directory / (
+                time.strftime("Online-%Y%m%d-%H%M%S-") + secrets.token_hex(4)
+            )
+            folder.mkdir(mode=0o700)
+            for number, data in self.packets.items():
+                target = folder / f"Game-{number}.yrp"
+                with target.open("xb") as out:
+                    out.write(data)
+                print(f"Replay saved: {target}", flush=True)
+        except OSError as exc:
+            logger.warning("Unable to save server replays: %s", exc)

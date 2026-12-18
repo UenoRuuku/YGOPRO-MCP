@@ -22,7 +22,16 @@ class Reader:
         return self.take("I")[0]
 
 
-class Decision:
+class Choices:
+    def public(self):
+        return dict(
+            self.details,
+            decision=self.id,
+            choices=[dict(item, index=i) for i, (item, _) in enumerate(self.entries)],
+        )
+
+
+class Decision(Choices):
     def __init__(self, packet, board, catalog):
         r = Reader(packet)
         kind = r.byte()
@@ -235,13 +244,6 @@ class Decision:
         # The option order and opaque tokens must not encode original deck order.
         self.entries.sort(
             key=lambda pair: (pair[0].get("zone") == "deck", pair[0].get("id", 0))
-        )
-
-    def public(self):
-        return dict(
-            self.details,
-            decision=self.id,
-            choices=[dict(item, index=i) for i, (item, _) in enumerate(self.entries)],
         )
 
     def encode(self, indices):

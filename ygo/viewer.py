@@ -18,6 +18,11 @@ PHASES = {
     "end": "结束阶段",
 }
 ACTIONS = {
+    "scissors": "剪刀",
+    "rock": "石头",
+    "paper": "布",
+    "go_first": "选择先攻",
+    "go_second": "选择后攻",
     "summon": "通常召唤",
     "special_summon": "特殊召唤",
     "change_position": "改变表示形式",
@@ -67,7 +72,7 @@ def card_text(card):
         name += "（里侧）"
     if "stance" in card:
         name += "  攻" if card["stance"] == "attack" else "  守"
-    if "atk" in card:
+    if "atk" in card and "defense" in card:
         name += f"  {card['atk']}/{card['defense']}"
     return slot + name
 
@@ -77,12 +82,25 @@ def describe(view):
     if board:
         player = "我方" if board["turn_player"] == "me" else "对方"
         title = f"第 {board['turn']} 回合    {player}    {PHASES.get(board['phase'], '阶段转换')}    连锁 {board['chain_length']}"
+        if board.get("stats_pending_refresh"):
+            title += "    攻防待刷新"
     elif view["status"] == "finished":
         title = {"win": "我方获胜", "loss": "我方落败", "draw": "平局"}[view["result"]]
+    elif view["status"] == "game_over":
+        title = "本局结束，等待服务器结算"
+    elif view["status"] == "siding":
+        title = "等待对方换备" if view["ready"] else "我方 Agent 正在换备"
+    elif view["status"] == "connecting":
+        title = "正在连接对战房间"
+    elif view["status"] == "opening":
+        title = "猜拳与先后攻选择"
     elif view["status"] == "building":
-        title = "等待对手准备" if view["ready"] else "等待我方 Agent 完成组卡"
+        title = "等待对手或房主开始" if view["ready"] else "等待我方 Agent 完成组卡"
     else:
         title = "对局已中止"
+    if "match" in view:
+        score = view["match"]
+        title = f"第 {score['game']} 局 · {score['wins']} 胜 {score['losses']} 负 {score['draws']} 平    {title}"
     lines = []
     if board:
         for key, label in [("opponent", "对方"), ("me", "我方 Agent")]:

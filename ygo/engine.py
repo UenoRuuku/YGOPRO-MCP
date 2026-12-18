@@ -60,13 +60,83 @@ def load_engine():
     return dll
 
 
-class Engine:
+class VisibleEvents:
     def __init__(self, catalog):
         self.catalog = catalog
+        self.events = [[], []]
+
+    def record(self, packet):
+        # Only complete, explicitly addressed confirmations and public activations.
+        kind = packet[0]
+        if kind in (54, 60, 62, 64) and len(packet) == 9:
+            _, code, player, zone, slot, pos = struct.unpack("<BIBBBB", packet)
+            if zone not in (4, 8) or player not in (0, 1):
+                return
+            name = {54: "set", 60: "summon", 62: "special_summon", 64: "flip_summon"}[
+                kind
+            ]
+            for viewer in (0, 1):
+                event = {
+                    "event": name,
+                    "side": "me" if viewer == player else "opponent",
+                    "zone": ZONES[zone],
+                    "slot": slot,
+                }
+                if kind != 54 and pos & 5:
+                    event["card"] = self.catalog.label(code)
+                self.note(viewer, event)
+            return
+        if kind == 110 and len(packet) == 9 and packet[2] == 4 and packet[6] in (0, 4):
+            for viewer in (0, 1):
+                self.note(
+                    viewer,
+                    {
+                        "event": "attack",
+                        "side": "me" if viewer == packet[1] else "opponent",
+                        "attacker_slot": packet[3],
+                        "target_slot": packet[7] if packet[6] else None,
+                    },
+                )
+            return
+        if kind == 70 and len(packet) == 17:
+            code = struct.unpack_from("<I", packet, 1)[0]
+            event = {
+                "event": "activate",
+                "card": self.catalog.label(code),
+                "link": packet[-1],
+            }
+            recipients = [0, 1]
+        elif kind in (30, 31, 42):
+            start = 4 if kind == 31 else 3
+            if len(packet) < start or len(packet) != start + 7 * packet[start - 1]:
+                return
+            cards = [
+                self.catalog.label(code)
+                for code, _, _, _ in struct.iter_unpack("<IBBB", packet[start:])
+            ]
+            if kind == 31:
+                cards.sort(key=lambda item: item["id"])
+            event = {
+                "event": {30: "show_top", 31: "show_cards", 42: "show_extra"}[kind],
+                "cards": cards,
+            }
+            recipients = [packet[1]] if kind == 31 else [0, 1]
+        else:
+            return
+        for viewer in recipients:
+            self.note(viewer, event)
+
+    def note(self, viewer, event):
+        self.events[viewer].append(event)
+        self.events[viewer] = self.events[viewer][-24:]
+
+
+class Engine(VisibleEvents):
+    def __init__(self, catalog):
+        super().__init__(catalog)
         self.lib = load_engine()
         self.handle = None
         self.failed = False
-        self.events = [[], []]
         self.cache = {}
         self.callbacks = (
             CardReader(self.read_card),
@@ -197,71 +267,6 @@ class Engine:
             if result & 0x20000000:
                 break
         raise RuntimeError("engine stopped")
-
-    def record(self, packet):
-        # Only complete, explicitly addressed confirmations and public activations.
-        kind = packet[0]
-        if kind in (54, 60, 62, 64) and len(packet) == 9:
-            _, code, player, zone, slot, pos = struct.unpack("<BIBBBB", packet)
-            if zone not in (4, 8) or player not in (0, 1):
-                return
-            name = {54: "set", 60: "summon", 62: "special_summon", 64: "flip_summon"}[
-                kind
-            ]
-            for viewer in (0, 1):
-                event = {
-                    "event": name,
-                    "side": "me" if viewer == player else "opponent",
-                    "zone": ZONES[zone],
-                    "slot": slot,
-                }
-                if kind != 54 and pos & 5:
-                    event["card"] = self.catalog.label(code)
-                self.note(viewer, event)
-            return
-        if kind == 110 and len(packet) == 9 and packet[2] == 4 and packet[6] in (0, 4):
-            for viewer in (0, 1):
-                self.note(
-                    viewer,
-                    {
-                        "event": "attack",
-                        "side": "me" if viewer == packet[1] else "opponent",
-                        "attacker_slot": packet[3],
-                        "target_slot": packet[7] if packet[6] else None,
-                    },
-                )
-            return
-        if kind == 70 and len(packet) == 17:
-            code = struct.unpack_from("<I", packet, 1)[0]
-            event = {
-                "event": "activate",
-                "card": self.catalog.label(code),
-                "link": packet[-1],
-            }
-            recipients = [0, 1]
-        elif kind in (30, 31, 42):
-            start = 4 if kind == 31 else 3
-            if len(packet) < start or len(packet) != start + 7 * packet[start - 1]:
-                return
-            cards = [
-                self.catalog.label(code)
-                for code, _, _, _ in struct.iter_unpack("<IBBB", packet[start:])
-            ]
-            if kind == 31:
-                cards.sort(key=lambda item: item["id"])
-            event = {
-                "event": {30: "show_top", 31: "show_cards", 42: "show_extra"}[kind],
-                "cards": cards,
-            }
-            recipients = [packet[1]] if kind == 31 else [0, 1]
-        else:
-            return
-        for viewer in recipients:
-            self.note(viewer, event)
-
-    def note(self, viewer, event):
-        self.events[viewer].append(event)
-        self.events[viewer] = self.events[viewer][-24:]
 
     def view(self, viewer):
         info = (I * 6)()
